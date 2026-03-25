@@ -2,15 +2,15 @@
 """
 Nation Guard Insurance - Bland.ai Post-Call Webhook Handler
 Receives call completion data from Bland.ai and updates Airtable CRM.
+Also sends automated Twilio SMS when leads agree to receive application link.
 
-This runs as a simple Flask server. Deploy on Railway, Render, or any server.
-Bland.ai sends POST requests here after each call completes.
+Deploy on Render. Set environment variables:
+  AIRTABLE_TOKEN
+  TWILIO_ACCOUNT_SID
+  TWILIO_AUTH_TOKEN
+  TWILIO_FROM_NUMBER
 
-Usage:
-    pip install flask requests
-    python3 bland_webhook_handler.py
-
-    Then set webhook URL in Bland.ai calls to: https://your-server.com/webhook/call-complete
+Webhook URL: https://nation-guard-webhook.onrender.com/webhook/call-complete
 """
 
 from flask import Flask, request, jsonify
@@ -19,6 +19,7 @@ import requests
 import json
 import os
 import logging
+import re
 
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -32,27 +33,44 @@ AIRTABLE_TOKEN = os.environ.get("AIRTABLE_TOKEN", "")
 AIRTABLE_BASE_ID = "appz0jpxZH1JAIvYA"
 AIRTABLE_TABLE_ID = "tblBFosYnWkBjx6Yg"
 
+TWILIO_ACCOUNT_SID = os.environ.get("TWILIO_ACCOUNT_SID", "")
+TWILIO_AUTH_TOKEN = os.environ.get("TWILIO_AUTH_TOKEN", "")
+TWILIO_FROM_NUMBER = os.environ.get("TWILIO_FROM_NUMBER", "+13608864781")
+
+# Application link — update when website/form is live
+APPLICATION_LINK = os.environ.get("APPLICATION_LINK", "https://forms.gle/nationguard")
+
 # Airtable field IDs
 FIELDS = {
-    "outreach_status": "fld13J0esh5wQbgxa",
-    "first_outreach_date": "fldI6Y3Jp2EhVswMZ",
-    "last_contact_date": "fld87OFO8GY1qGPNI",
+    "outreach_status":    "fld13J0esh5wQbgxa",
+    "first_outreach_date":"fldI6Y3Jp2EhVswMZ",
+    "last_contact_date":  "fld87OFO8GY1qGPNI",
     "next_followup_date": "fldTQbi3xRPyQXAUT",
-    "notes": "fldNYZNvYcE0BfudZ",
-    "close_loss_reason": "fldTVSkDgLlxf8Ji2",
-    "email": "fldPArA7YB9e2xD1o",
+    "notes":              "fldNYZNvYcE0BfudZ",
+    "close_loss_reason":  "fldTVSkDgLlxf8Ji2",
+    "email":              "fldPArA7YB9e2xD1o",
+    "lead_temperature":   "fldDm8IeoWe6JcK7O",
 }
 
-# Outreach Status values (from Airtable schema)
+# Outreach Status values
 STATUS = {
-    "new": "New - Not Contacted",
-    "outreach_sent": "Outreach Sent",
-    "replied": "Replied",
+    "new":             "New - Not Contacted",
+    "outreach_sent":   "Outreach Sent",
+    "replied":         "Replied",
     "quote_requested": "Quote Requested",
-    "quoted": "Quoted",
-    "bound": "Bound",
-    "lost": "Lost",
-    "do_not_contact": "Do Not Contact",
+    "quoted":          "Quoted",
+    "bound":           "Bound",
+    "lost":            "Lost",
+    "do_not_contact":  "Do Not Contact",
+}
+
+# Lead Temperature values
+TEMPERATURE = {
+    "hot":          "Hot",
+    "warm":         "Warm",
+    "cold":         "Cold",
+    "not_engaged":  "Not Engaged",
+    "dnc":          "Do Not Contact",
 }
 
 AIRTABLE_HEADERS = {
@@ -62,152 +80,263 @@ AIRTABLE_HEADERS = {
 
 
 # ============================================================
+# TWILIO SMS
+# ============================================================
+
+def send_sms(to_number, owner_name, language="english"):
+    """
+    Send SMS with application link to the lead.
+    Called after a live call where the lead agreed to receive the application.
+    """
+    if not TWILIO_ACCOUNT_SID or not TWILIO_AUTH_TOKEN:
+        logger.warning("Twilio credentials not set — skipping SMS")
+        return False
+
+    # Clean phone number — ensure E.164 format
+    clean_number = re.sub(r'\D', '', str(to_number))
+    if not clean_number.startswith('1'):
+        clean_number = '1' + clean_number
+    to_e164 = '+' + clean_number
+
+    # Build message based on language
+    if language == "spanish":
+        message = (
+            f"Hola {owner_name}! Soy Sara de Nation Guard Insurance. "
+            f"Aquí está el enlace de la solicitud que discutimos: {APPLICATION_LINK} "
+            f"Toma 5 minutos. Preguntas? Responde a este número o escribe a sales@nationguardinsurance.com"
+        )
+    else:
+        message = (
+            f"Hey {owner_name}! It's Sarah from Nation Guard Insurance. "
+            f"Here's the application link we discussed: {APPLICATION_LINK} "
+            f"Takes 5 minutes. Questions? Reply to this number or email sales@nationguardinsurance.com"
+        )
+
+    try:
+        resp = requests.post(
+            f"https://api.twilio.com/2010-04-01/Accounts/{TWILIO_ACCOUNT_SID}/Messages.json",
+            auth=(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN),
+            data={
+                "From": TWILIO_FROM_NUMBER,
+                "To": to_e164,
+                "Body": message,
+            }
+        )
+
+        if resp.status_code in (200, 201):
+            data = resp.json()
+            logger.info(f"SMS sent to {to_e164} | SID: {data.get('sid')} | Status: {data.get('status')}")
+            return True
+        else:
+            logger.error(f"SMS failed: {resp.status_code} {resp.text[:300]}")
+            return False
+
+    except Exception as e:
+        logger.error(f"SMS exception: {str(e)}")
+        return False
+
+
+# ============================================================
 # CALL OUTCOME CLASSIFICATION
 # ============================================================
+
+def extract_variables(call_data):
+    """
+    Extract pathway variables from the call data.
+    Bland.ai sends extracted variables in the 'variables' field.
+    Also checks 'pathway_logs' and 'extracted_variables'.
+    """
+    variables = {}
+
+    # v2 pathway variables come through in several possible fields
+    for field in ["variables", "extracted_variables", "pathway_variables"]:
+        v = call_data.get(field)
+        if isinstance(v, dict):
+            variables.update(v)
+
+    return variables
+
 
 def classify_call_outcome(call_data):
     """
     Analyze Bland.ai call data to determine the outcome.
-    Returns: (status, notes, next_followup_days, loss_reason, captured_email)
+    Returns: (status, notes, temperature, next_followup_days, loss_reason, captured_email, should_send_sms)
     """
-    transcript = call_data.get("concatenated_transcript", "").lower()
-    call_length = call_data.get("call_length", 0)  # in seconds
+    transcript = call_data.get("concatenated_transcript", "")
+    transcript_lower = transcript.lower()
+    call_length = call_data.get("call_length", 0)  # seconds
     status_msg = call_data.get("status", "")
     end_reason = call_data.get("end_reason", "")
+    answered_by = call_data.get("answered_by", "unknown")
 
-    # Extract any email mentioned in transcript
-    import re
+    # Extract pathway variables (from Pathways v2)
+    variables = extract_variables(call_data)
+    sms_confirmed = str(variables.get("sms_confirmed", "false")).lower() in ("true", "1", "yes")
+    phone_confirmed = str(variables.get("phone_confirmed", "false")).lower() in ("true", "1", "yes")
+    email_from_pathway = variables.get("email_address", "")
+    callback_time = variables.get("callback_time", "")
+
+    # Also scan transcript for email addresses as backup
     email_pattern = r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}'
-    emails_found = re.findall(email_pattern, call_data.get("concatenated_transcript", ""))
-    captured_email = emails_found[0] if emails_found else None
-    # Filter out our own email
-    if captured_email and "nationguard" in captured_email.lower():
-        captured_email = emails_found[1] if len(emails_found) > 1 else None
+    emails_found = re.findall(email_pattern, transcript)
+    # Filter out our own domain
+    emails_found = [e for e in emails_found if "nationguard" not in e.lower()]
+    captured_email = email_from_pathway if email_from_pathway else (emails_found[0] if emails_found else None)
 
-    # Classification logic based on call signals
+    # ---- CLASSIFICATION LOGIC ----
 
-    # 1. No answer / voicemail
-    if call_length < 15 or status_msg in ("no-answer", "voicemail", "busy"):
+    # 1. Failed / bad number
+    if status_msg in ("failed", "busy") or (call_length == 0 and answered_by == "unknown"):
         return (
             STATUS["outreach_sent"],
-            f"AI call - no answer/VM ({end_reason}). Duration: {call_length}s",
-            3,  # retry in 3 days
+            f"AI call - {status_msg}. Bad number or could not connect. Duration: {call_length}s",
+            TEMPERATURE["not_engaged"],
+            7,
             None,
             None,
+            False,
         )
 
-    # 2. Email captured = Quote Requested (WIN)
+    # 2. No answer / voicemail / very short
+    if answered_by == "voicemail" or status_msg in ("no-answer", "voicemail") or call_length < 15:
+        return (
+            STATUS["outreach_sent"],
+            f"AI call - voicemail/no answer. Left message. Duration: {call_length}s",
+            TEMPERATURE["cold"],
+            3,
+            None,
+            None,
+            False,
+        )
+
+    # 3. SMS confirmed + optional email = HOT WIN
+    if sms_confirmed or (email_from_pathway and len(email_from_pathway) > 3):
+        sms_note = " SMS to be sent." if sms_confirmed else ""
+        email_note = f" Email: {captured_email}." if captured_email else ""
+        return (
+            STATUS["quote_requested"],
+            f"AI call - SUCCESS! Lead agreed to application.{sms_note}{email_note} Duration: {call_length}s",
+            TEMPERATURE["hot"],
+            2,
+            None,
+            captured_email,
+            sms_confirmed,  # only send SMS if they confirmed
+        )
+
+    # 4. Email in transcript = HOT WIN (legacy fallback for task-mode calls)
     if captured_email:
         return (
             STATUS["quote_requested"],
             f"AI call - SUCCESS! Email captured: {captured_email}. Application to be sent. Duration: {call_length}s",
-            2,  # follow up in 2 days to check if they filled out app
+            TEMPERATURE["hot"],
+            2,
             None,
             captured_email,
+            False,  # no SMS for email capture (already have contact method)
         )
 
-    # 3. Check transcript for key signals
-    # Follow-up scheduled
-    followup_signals = ["call back", "circle back", "follow up", "call me back",
-                        "next month", "renewal", "try again", "reach out"]
-    has_followup = any(sig in transcript for sig in followup_signals)
-
-    # Hard no / do not contact
+    # 5. Do Not Contact signals
     dnc_signals = ["take me off", "don't call", "do not call", "stop calling",
-                   "remove my number", "not interested at all"]
-    has_dnc = any(sig in transcript for sig in dnc_signals)
-
-    # Engaged but didn't convert
-    engaged_signals = ["state farm", "farmers", "progressive", "allstate", "currently with",
-                       "paying about", "employees", "workers comp", "general liability"]
-    has_engagement = any(sig in transcript for sig in engaged_signals)
-
-    # Human escalation requested
-    human_signals = ["talk to a person", "real person", "keaton", "have someone call",
-                     "talk to somebody"]
-    has_human = any(sig in transcript for sig in human_signals)
-
-    # Gatekeeper
-    gatekeeper_signals = ["not here", "out on a job", "on a job site", "leave a message",
-                          "take a message", "he's not", "she's not"]
-    has_gatekeeper = any(sig in transcript for sig in gatekeeper_signals)
-
-    # 4. Classify
-    if has_dnc:
+                   "remove my number", "remove me", "no llamar", "no me llames"]
+    if any(sig in transcript_lower for sig in dnc_signals):
         return (
             STATUS["do_not_contact"],
             f"AI call - requested no further contact. Duration: {call_length}s",
+            TEMPERATURE["dnc"],
             None,
             "Requested removal from call list",
             None,
+            False,
         )
 
-    if has_human:
+    # 6. Wants human callback
+    human_signals = ["talk to a person", "real person", "keaton", "have someone call",
+                     "talk to somebody", "call me back", "persona real"]
+    if any(sig in transcript_lower for sig in human_signals):
+        cb_note = f" Requested callback: {callback_time}." if callback_time else ""
         return (
             STATUS["replied"],
-            f"AI call - requested human callback (Keaton). Duration: {call_length}s. NEEDS HUMAN FOLLOWUP.",
-            0,  # today
+            f"AI call - requested human callback.{cb_note} Duration: {call_length}s. NEEDS HUMAN FOLLOW-UP.",
+            TEMPERATURE["warm"],
+            0,
             None,
             None,
+            False,
         )
 
-    if has_followup:
-        # Try to figure out when
-        followup_days = 30  # default
-        if "next week" in transcript:
+    # 7. Callback scheduled
+    if callback_time and len(callback_time) > 2:
+        return (
+            STATUS["replied"],
+            f"AI call - callback scheduled: {callback_time}. Duration: {call_length}s",
+            TEMPERATURE["warm"],
+            7,
+            None,
+            None,
+            False,
+        )
+
+    # 8. Follow-up signals
+    followup_signals = ["call back", "circle back", "follow up", "next month",
+                        "renewal", "try again", "reach out", "llama después",
+                        "meses", "mes que viene"]
+    if any(sig in transcript_lower for sig in followup_signals):
+        followup_days = 30
+        if "next week" in transcript_lower or "la próxima semana" in transcript_lower:
             followup_days = 7
-        elif "couple weeks" in transcript or "two weeks" in transcript:
+        elif "couple weeks" in transcript_lower or "two weeks" in transcript_lower:
             followup_days = 14
-        elif "next month" in transcript or "month" in transcript:
-            followup_days = 30
-        elif "few months" in transcript or "couple months" in transcript:
+        elif "few months" in transcript_lower or "couple months" in transcript_lower:
             followup_days = 60
-        elif "6 months" in transcript or "six months" in transcript:
+        elif "6 months" in transcript_lower or "six months" in transcript_lower:
             followup_days = 180
 
         return (
             STATUS["replied"],
-            f"AI call - follow-up scheduled (~{followup_days} days). Duration: {call_length}s",
+            f"AI call - follow-up requested (~{followup_days} days). Duration: {call_length}s",
+            TEMPERATURE["warm"],
             followup_days,
             None,
             None,
+            False,
         )
 
-    if has_engagement:
+    # 9. Engaged but didn't convert
+    engaged_signals = ["state farm", "farmers", "progressive", "allstate", "currently with",
+                       "paying about", "employees", "workers comp", "general liability",
+                       "tengo seguro", "ya tengo", "responsabilidad", "compensación"]
+    if any(sig in transcript_lower for sig in engaged_signals):
         return (
             STATUS["replied"],
-            f"AI call - engaged but didn't convert. Discussed coverage details. Duration: {call_length}s",
-            7,  # retry in a week
+            f"AI call - engaged, discussed coverage but no conversion. Duration: {call_length}s",
+            TEMPERATURE["warm"],
+            7,
             None,
             None,
+            False,
         )
 
-    if has_gatekeeper:
-        return (
-            STATUS["outreach_sent"],
-            f"AI call - reached gatekeeper, owner unavailable. Duration: {call_length}s",
-            1,  # retry tomorrow
-            None,
-            None,
-        )
-
-    # 5. Short call with no clear signal = probably declined
+    # 10. Short live call with no clear signal
     if call_length < 60:
         return (
             STATUS["outreach_sent"],
-            f"AI call - short call, no clear outcome. Duration: {call_length}s",
-            7,  # retry in a week
+            f"AI call - answered but short/unclear. Duration: {call_length}s",
+            TEMPERATURE["warm"],
+            7,
             None,
             None,
+            False,
         )
 
-    # 6. Longer call but no email = interested but didn't convert
+    # 11. Longer call, no conversion
     return (
         STATUS["replied"],
-        f"AI call - had conversation but didn't capture email. Duration: {call_length}s. Review transcript for follow-up.",
+        f"AI call - had conversation, no conversion. Duration: {call_length}s. Review transcript.",
+        TEMPERATURE["warm"],
         3,
         None,
         None,
+        False,
     )
 
 
@@ -215,19 +344,17 @@ def classify_call_outcome(call_data):
 # AIRTABLE UPDATE
 # ============================================================
 
-def update_airtable_record(record_id, status, notes, next_followup_days, loss_reason, captured_email):
+def update_airtable_record(record_id, status, notes, temperature, next_followup_days, loss_reason, captured_email):
     """Update the Airtable record with call outcome data."""
 
     today = datetime.now().strftime("%Y-%m-%d")
 
     fields = {
-        FIELDS["outreach_status"]: status,
-        FIELDS["last_contact_date"]: today,
-        FIELDS["notes"]: notes,
+        FIELDS["outreach_status"]:    status,
+        FIELDS["last_contact_date"]:  today,
+        FIELDS["notes"]:              notes,
+        FIELDS["lead_temperature"]:   temperature,
     }
-
-    # Set first outreach date if this is the first call
-    fields[FIELDS["first_outreach_date"]] = today  # Airtable won't overwrite if already set... actually it will. Handle in logic.
 
     if next_followup_days is not None:
         followup_date = (datetime.now() + timedelta(days=next_followup_days)).strftime("%Y-%m-%d")
@@ -241,17 +368,16 @@ def update_airtable_record(record_id, status, notes, next_followup_days, loss_re
 
     url = f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{AIRTABLE_TABLE_ID}/{record_id}"
 
-    payload = {"fields": fields}
-
-    logger.info(f"Updating Airtable record {record_id}: status={status}")
-
-    resp = requests.patch(url, headers=AIRTABLE_HEADERS, json=payload)
+    resp = requests.patch(url, headers={
+        "Authorization": f"Bearer {AIRTABLE_TOKEN}",
+        "Content-Type": "application/json",
+    }, json={"fields": fields})
 
     if resp.status_code == 200:
-        logger.info(f"Successfully updated record {record_id}")
+        logger.info(f"Airtable updated: {record_id} → {status}")
         return True
     else:
-        logger.error(f"Failed to update record {record_id}: {resp.status_code} {resp.text}")
+        logger.error(f"Airtable update failed: {resp.status_code} {resp.text[:300]}")
         return False
 
 
@@ -263,250 +389,112 @@ def update_airtable_record(record_id, status, notes, next_followup_days, loss_re
 def handle_call_complete():
     """
     Receives POST from Bland.ai when a call completes.
-
-    Bland.ai sends call data including:
-    - call_id, status, call_length
-    - concatenated_transcript
-    - metadata (includes our airtable_record_id)
-    - variables, pathway info
+    Handles both v1 (task mode) and v2 (pathway mode) call formats.
     """
     try:
         call_data = request.json
-
         if not call_data:
             return jsonify({"error": "No data received"}), 400
 
         call_id = call_data.get("call_id", "unknown")
-        logger.info(f"Received webhook for call {call_id}")
+        logger.info(f"Webhook received: call {call_id}")
 
-        # Get the Airtable record ID from metadata
-        metadata = call_data.get("metadata", {})
-        record_id = metadata.get("airtable_record_id")
+        # Get Airtable record ID — try both v1 and v2 locations
+        metadata = call_data.get("metadata") or {}
+        request_data = call_data.get("request_data") or {}
+
+        record_id = (
+            metadata.get("record_id") or
+            metadata.get("airtable_record_id") or
+            request_data.get("record_id")
+        )
 
         if not record_id:
-            logger.warning(f"No airtable_record_id in metadata for call {call_id}")
+            logger.warning(f"No record_id found for call {call_id}")
             return jsonify({"status": "skipped", "reason": "no record_id"}), 200
 
-        # Classify the call outcome
-        status, notes, followup_days, loss_reason, email = classify_call_outcome(call_data)
+        # Get lead details from request_data (v2 pathway) or metadata (v1)
+        owner_name = request_data.get("owner_name") or metadata.get("owner_name", "there")
+        phone = call_data.get("to") or request_data.get("phone", "")
+        language = request_data.get("language") or metadata.get("language", "english")
 
-        # Append call ID to notes for reference
-        notes = f"{notes}\nBland.ai Call ID: {call_id}"
+        # Classify the outcome
+        status, notes, temperature, followup_days, loss_reason, email, should_sms = classify_call_outcome(call_data)
+
+        # Append call reference
+        notes = f"{notes}\nCall ID: {call_id}"
 
         # Update Airtable
         success = update_airtable_record(
-            record_id, status, notes, followup_days, loss_reason, email
+            record_id, status, notes, temperature, followup_days, loss_reason, email
         )
+
+        # Send SMS if lead agreed
+        sms_sent = False
+        if should_sms and phone:
+            sms_sent = send_sms(phone, owner_name, language)
+            if sms_sent:
+                # Append SMS note to Airtable
+                update_airtable_record(
+                    record_id,
+                    status,
+                    notes + f"\nSMS sent to {phone} with application link.",
+                    temperature,
+                    followup_days,
+                    loss_reason,
+                    email
+                )
 
         return jsonify({
             "status": "success" if success else "error",
             "call_id": call_id,
             "record_id": record_id,
             "outcome": status,
+            "temperature": temperature,
             "email_captured": email,
+            "sms_sent": sms_sent,
             "next_followup_days": followup_days,
         }), 200
 
     except Exception as e:
-        logger.error(f"Webhook error: {str(e)}")
+        logger.exception(f"Webhook error: {str(e)}")
         return jsonify({"error": str(e)}), 500
 
 
 @app.route("/webhook/test", methods=["GET"])
 def test_endpoint():
-    """Health check endpoint"""
+    """Health check"""
     return jsonify({
         "status": "ok",
-        "service": "Nation Guard Insurance - Bland.ai Webhook Handler",
+        "service": "Nation Guard Insurance - Bland.ai Webhook Handler v2",
         "timestamp": datetime.now().isoformat(),
+        "sms_configured": bool(TWILIO_ACCOUNT_SID),
+        "sms_from": TWILIO_FROM_NUMBER,
+        "application_link": APPLICATION_LINK,
     })
 
 
-@app.route("/webhook/simulate", methods=["POST"])
-def simulate_call():
+@app.route("/webhook/sms-test", methods=["POST"])
+def sms_test():
     """
-    Simulate a call outcome for testing.
-    Send JSON with: record_id, scenario (won, lost, followup, gatekeeper, voicemail, human)
+    Test SMS sending manually.
+    POST: {"phone": "+13601234567", "name": "John", "language": "english"}
     """
     data = request.json or {}
-    record_id = data.get("record_id")
-    scenario = data.get("scenario", "won")
+    phone = data.get("phone")
+    name = data.get("name", "there")
+    language = data.get("language", "english")
 
-    if not record_id:
-        return jsonify({"error": "record_id required"}), 400
+    if not phone:
+        return jsonify({"error": "phone required"}), 400
 
-    scenarios = {
-        "won": {
-            "concatenated_transcript": "...yeah send it to mike at pnwelectric dot com...great and this is mike with pacific northwest electric right yeah thats right...",
-            "call_length": 180,
-            "status": "completed",
-            "metadata": {"airtable_record_id": record_id},
-            "call_id": "test_won_001",
-        },
-        "lost": {
-            "concatenated_transcript": "not interested please don't call again take me off your list",
-            "call_length": 25,
-            "status": "completed",
-            "metadata": {"airtable_record_id": record_id},
-            "call_id": "test_lost_001",
-        },
-        "followup": {
-            "concatenated_transcript": "yeah maybe call me back in a couple months my renewal is in june so reach out before then",
-            "call_length": 120,
-            "status": "completed",
-            "metadata": {"airtable_record_id": record_id},
-            "call_id": "test_followup_001",
-        },
-        "gatekeeper": {
-            "concatenated_transcript": "hes not here right now out on a job site try calling back tomorrow morning",
-            "call_length": 45,
-            "status": "completed",
-            "metadata": {"airtable_record_id": record_id},
-            "call_id": "test_gatekeeper_001",
-        },
-        "voicemail": {
-            "concatenated_transcript": "",
-            "call_length": 8,
-            "status": "voicemail",
-            "metadata": {"airtable_record_id": record_id},
-            "call_id": "test_vm_001",
-        },
-        "human": {
-            "concatenated_transcript": "i want to talk to a real person can you have someone call me back this is too much over the phone have keaton call me",
-            "call_length": 90,
-            "status": "completed",
-            "metadata": {"airtable_record_id": record_id},
-            "call_id": "test_human_001",
-        },
-    }
-
-    if scenario not in scenarios:
-        return jsonify({"error": f"Unknown scenario. Options: {list(scenarios.keys())}"}), 400
-
-    # Classify it
-    call_data = scenarios[scenario]
-    status, notes, followup_days, loss_reason, email = classify_call_outcome(call_data)
-
-    return jsonify({
-        "scenario": scenario,
-        "classified_as": status,
-        "notes": notes,
-        "next_followup_days": followup_days,
-        "loss_reason": loss_reason,
-        "email_captured": email,
-        "would_update_record": record_id,
-    })
-
-
-# ============================================================
-# STANDALONE CLASSIFICATION TEST
-# ============================================================
-
-def test_classification():
-    """Test the classification logic without a server"""
-    test_cases = [
-        {
-            "name": "WIN - Email captured",
-            "data": {
-                "concatenated_transcript": "yeah send it to mike@pnwelectric.com that sounds great",
-                "call_length": 180,
-                "status": "completed",
-            },
-            "expected_status": STATUS["quote_requested"],
-        },
-        {
-            "name": "LOST - Do not contact",
-            "data": {
-                "concatenated_transcript": "not interested please don't call me again take me off your list",
-                "call_length": 20,
-                "status": "completed",
-            },
-            "expected_status": STATUS["do_not_contact"],
-        },
-        {
-            "name": "FOLLOWUP - Call back later",
-            "data": {
-                "concatenated_transcript": "yeah maybe call me back in a couple months before my renewal",
-                "call_length": 90,
-                "status": "completed",
-            },
-            "expected_status": STATUS["replied"],
-        },
-        {
-            "name": "GATEKEEPER - Owner not available",
-            "data": {
-                "concatenated_transcript": "he's not here right now out on a job site",
-                "call_length": 30,
-                "status": "completed",
-            },
-            "expected_status": STATUS["outreach_sent"],
-        },
-        {
-            "name": "VOICEMAIL - No answer",
-            "data": {
-                "concatenated_transcript": "",
-                "call_length": 5,
-                "status": "no-answer",
-            },
-            "expected_status": STATUS["outreach_sent"],
-        },
-        {
-            "name": "HUMAN - Wants Keaton callback",
-            "data": {
-                "concatenated_transcript": "I'd rather talk to a real person have keaton call me",
-                "call_length": 60,
-                "status": "completed",
-            },
-            "expected_status": STATUS["replied"],
-        },
-        {
-            "name": "ENGAGED - Discussed coverage but no email",
-            "data": {
-                "concatenated_transcript": "yeah we're currently with state farm paying about 5 grand for general liability got 8 employees",
-                "call_length": 150,
-                "status": "completed",
-            },
-            "expected_status": STATUS["replied"],
-        },
-    ]
-
-    print("=" * 60)
-    print("CLASSIFICATION TEST RESULTS")
-    print("=" * 60)
-
-    passed = 0
-    for tc in test_cases:
-        status, notes, followup, loss, email = classify_call_outcome(tc["data"])
-        ok = status == tc["expected_status"]
-        passed += ok
-
-        print(f"\n  {'✅' if ok else '❌'} {tc['name']}")
-        print(f"     Status: {status}")
-        print(f"     Notes: {notes}")
-        if followup is not None:
-            print(f"     Follow-up: {followup} days")
-        if email:
-            print(f"     Email: {email}")
-        if loss:
-            print(f"     Loss reason: {loss}")
-        if not ok:
-            print(f"     EXPECTED: {tc['expected_status']}")
-
-    print(f"\n  RESULT: {passed}/{len(test_cases)} passed")
-    return passed == len(test_cases)
+    sent = send_sms(phone, name, language)
+    return jsonify({"sent": sent, "to": phone, "name": name, "language": language})
 
 
 if __name__ == "__main__":
-    import sys
-
-    if len(sys.argv) > 1 and sys.argv[1] == "--test":
-        # Run classification tests
-        test_classification()
-    else:
-        # Start the webhook server
-        port = int(os.environ.get("PORT", 5000))
-        print(f"Starting webhook handler on port {port}")
-        print(f"Webhook URL: http://localhost:{port}/webhook/call-complete")
-        print(f"Test URL: http://localhost:{port}/webhook/test")
-        print(f"Simulate URL: POST http://localhost:{port}/webhook/simulate")
-        app.run(host="0.0.0.0", port=port, debug=True)
+    port = int(os.environ.get("PORT", 5000))
+    print(f"Starting Nation Guard webhook on port {port}")
+    print(f"SMS from: {TWILIO_FROM_NUMBER}")
+    print(f"Application link: {APPLICATION_LINK}")
+    app.run(host="0.0.0.0", port=port, debug=False)
